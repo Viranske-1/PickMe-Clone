@@ -1,0 +1,1560 @@
+<?php
+session_start();
+
+// ==========================================
+// 1. DATABASE CONNECTION & SETUP
+// ==========================================
+$db_host = 'sql100.infinityfree.com';
+$db_user = 'if0_41476517';
+$db_pass = '86PiebUgtx1'; // Set your MySQL password if needed
+$db_name = 'if0_41476517_XXX';
+
+// Connect without DB to create it if it doesn't exist
+$conn = new mysqli($db_host, $db_user, $db_pass);
+if ($conn->connect_error) {
+    die("Connection failed: " . $conn->connect_error);
+}
+
+// Create database
+$conn->query("CREATE DATABASE IF NOT EXISTS `$db_name`");
+$conn->select_db($db_name);
+
+// Create Users Table
+$conn->query("CREATE TABLE IF NOT EXISTS users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    email VARCHAR(100) UNIQUE NOT NULL,
+    password VARCHAR(255) NOT NULL,
+    role ENUM('customer', 'driver') NOT NULL,
+    wallet_balance DECIMAL(10,2) DEFAULT 0.00,
+    lat DECIMAL(10,6) DEFAULT 26.846700,
+    lng DECIMAL(10,6) DEFAULT 80.946200,
+    theme_pref VARCHAR(10) DEFAULT 'light',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)");
+
+// Create Rides Table
+$conn->query("CREATE TABLE IF NOT EXISTS rides (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    customer_id INT NOT NULL,
+    driver_id INT DEFAULT NULL,
+    status VARCHAR(20) DEFAULT 'requested',
+    pickup_lat DECIMAL(10,6) NOT NULL,
+    pickup_lng DECIMAL(10,6) NOT NULL,
+    drop_lat DECIMAL(10,6) NOT NULL,
+    drop_lng DECIMAL(10,6) NOT NULL,
+    pickup_addr VARCHAR(255) NOT NULL,
+    drop_addr VARCHAR(255) NOT NULL,
+    driver_lat DECIMAL(10,6) DEFAULT NULL,
+    driver_lng DECIMAL(10,6) DEFAULT NULL,
+    fare DECIMAL(10,2) NOT NULL,
+    vehicle_type VARCHAR(20) DEFAULT 'bike',
+    rating INT DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (driver_id) REFERENCES users(id) ON DELETE SET NULL
+)");
+
+// Migration Check for Rating (In case table already existed without it)
+$res = $conn->query("SHOW COLUMNS FROM rides LIKE 'rating'");
+if($res->num_rows == 0) {
+    $conn->query("ALTER TABLE rides ADD COLUMN rating INT DEFAULT 0 AFTER vehicle_type");
+}
+
+// Create Notifications Table
+$conn->query("CREATE TABLE IF NOT EXISTS notifications (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    message VARCHAR(255) NOT NULL,
+    type VARCHAR(20) DEFAULT 'info',
+    is_read BOOLEAN DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+)");
+
+// Insert Dummy Data for testing (If empty)
+$check = $conn->query("SELECT id FROM users LIMIT 1");
+if ($check->num_rows == 0) {
+    $pw = password_hash('123456', PASSWORD_DEFAULT);
+    $conn->query("INSERT INTO users (name, email, password, role, wallet_balance, lat, lng) VALUES 
+        ('Test Customer', 'customer@test.com', '$pw', 'customer', 1000.00, 26.8467, 80.9462),
+        ('Driver One', 'driver1@test.com', '$pw', 'driver', 0.00, 26.8480, 80.9480),
+        ('Driver Two', 'driver2@test.com', '$pw', 'driver', 0.00, 26.8450, 80.9450)");
+}
+
+// Helper Function: Distance (Haversine)
+function getDistance($lat1, $lon1, $lat2, $lon2) {
+    $earthRadius = 6371; // km
+    $latFrom = deg2rad($lat1);
+    $lonFrom = deg2rad($lon1);
+    $latTo = deg2rad($lat2);
+    $lonTo = deg2rad($lon2);
+    $latDelta = $latTo - $latFrom;
+    $lonDelta = $lonTo - $lonFrom;
+    $a = sin($latDelta / 2) * sin($latDelta / 2) +
+         cos($latFrom) * cos($latTo) * sin($lonDelta / 2) * sin($lonDelta / 2);
+    $c = 2 * atan2(sqrt($a), sqrt(1 - $a));
+    return $earthRadius * $c;
+}
+
+// Create Notification Helper
+function createNotification($conn, $user_id, $message, $type = 'info') {
+    $stmt = $conn->prepare("INSERT INTO notifications (user_id, message, type) VALUES (?, ?, ?)");
+    $stmt->bind_param("iss", $user_id, $message, $type);
+    $stmt->execute();
+}
+
+// ==========================================
+// 2. API ENDPOINTS (BACKEND)
+// ==========================================
+if (isset($_POST['api'])) {
+    header('Content-Type: application/json');
+    $api = $_POST['api'];
+    $response =['status' => 'error', 'msg' => 'Unknown API endpoint'];
+
+    if ($api === 'login') {
+        $email = $_POST['email'] ?? '';
+        $password = $_POST['password'] ?? '';
+        $stmt = $conn->prepare("SELECT id, password, role FROM users WHERE email = ?");
+        $stmt->bind_param("s", $email);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        if ($user = $res->fetch_assoc()) {
+            if (password_verify($password, $user['password'])) {
+                $_SESSION['user_id'] = $user['id'];
+                $_SESSION['role'] = $user['role'];
+                $response =['status' => 'success'];
+            } else {
+                $response =['status' => 'error', 'msg' => 'Invalid password'];
+            }
+        } else {
+            $response =['status' => 'error', 'msg' => 'User not found'];
+        }
+    }
+    
+    elseif ($api === 'register') {
+        $name = $_POST['name'] ?? '';
+        $email = $_POST['email'] ?? '';
+        $password = $_POST['password'] ?? '';
+        $role = $_POST['role'] ?? 'customer';
+        
+        $check = $conn->prepare("SELECT id FROM users WHERE email = ?");
+        $check->bind_param("s", $email);
+        $check->execute();
+        if ($check->get_result()->num_rows > 0) {
+            $response =['status' => 'error', 'msg' => 'Email already exists'];
+        } else {
+            $hashed = password_hash($password, PASSWORD_DEFAULT);
+            $wallet = 500.00; // Welcome Bonus
+            $stmt = $conn->prepare("INSERT INTO users (name, email, password, role, wallet_balance) VALUES (?, ?, ?, ?, ?)");
+            $stmt->bind_param("ssssd", $name, $email, $hashed, $role, $wallet);
+            if ($stmt->execute()) {
+                $_SESSION['user_id'] = $conn->insert_id;
+                $_SESSION['role'] = $role;
+                createNotification($conn, $_SESSION['user_id'], "Welcome to RidePro! Rs. 500 bonus added.", 'success');
+                $response = ['status' => 'success'];
+            } else {
+                $response =['status' => 'error', 'msg' => 'Registration failed'];
+            }
+        }
+    }
+
+    elseif ($api === 'logout') {
+        session_destroy();
+        $response =['status' => 'success'];
+    }
+
+    elseif ($api === 'get_user_data') {
+        if (!isset($_SESSION['user_id'])) {
+            echo json_encode(['status' => 'error', 'msg' => 'Not logged in']); exit;
+        }
+        $uid = $_SESSION['user_id'];
+        $role = $_SESSION['role'];
+        
+        $stmt = $conn->prepare("SELECT id, name, email, role, wallet_balance, lat, lng, theme_pref FROM users WHERE id = ?");
+        $stmt->bind_param("i", $uid);
+        $stmt->execute();
+        $user = $stmt->get_result()->fetch_assoc();
+
+        $notif_stmt = $conn->query("SELECT COUNT(*) as c FROM notifications WHERE user_id = $uid AND is_read = 0");
+        $user['unread_notif'] = $notif_stmt->fetch_assoc()['c'];
+
+        $active_ride = null;
+        $nearby_drivers =[];
+
+        if ($role === 'customer') {
+            $r_stmt = $conn->query("SELECT * FROM rides WHERE customer_id = $uid AND status NOT IN ('paid', 'cancelled') ORDER BY id DESC LIMIT 1");
+            if ($r_stmt->num_rows > 0) {
+                $active_ride = $r_stmt->fetch_assoc();
+            } else {
+                // Demo driver movement if no active ride
+                $d_stmt = $conn->query("SELECT id, lat, lng FROM users WHERE role = 'driver' ORDER BY RAND() LIMIT 1");
+                if ($d = $d_stmt->fetch_assoc()) {
+                    $o_lat = $user['lat'] + (rand(-40, 40) / 10000);
+                    $o_lng = $user['lng'] + (rand(-40, 40) / 10000);
+                    $conn->query("UPDATE users SET lat = $o_lat, lng = $o_lng WHERE id = {$d['id']}");
+                }
+            }
+            $drv_stmt = $conn->query("SELECT id, lat, lng FROM users WHERE role = 'driver'");
+            while($d = $drv_stmt->fetch_assoc()) $nearby_drivers[] = $d;
+        } else {
+            // Driver
+            $r_stmt = $conn->query("SELECT r.*, u.name as customer_name FROM rides r JOIN users u ON r.customer_id = u.id WHERE (r.driver_id = $uid OR r.status = 'requested') AND r.status NOT IN ('paid', 'cancelled') ORDER BY r.id DESC LIMIT 1");
+            if ($r_stmt->num_rows > 0) {
+                $active_ride = $r_stmt->fetch_assoc();
+            }
+        }
+
+        $response =['status' => 'success', 'user' => $user, 'active_ride' => $active_ride, 'nearby_drivers' => $nearby_drivers];
+    }
+
+    elseif ($api === 'request_ride') {
+        $uid = $_SESSION['user_id'];
+        // Cancel old
+        $conn->query("UPDATE rides SET status = 'cancelled' WHERE customer_id = $uid AND status NOT IN ('paid', 'cancelled')");
+        
+        $pLat = $_POST['pLat']; $pLng = $_POST['pLng'];
+        $dLat = $_POST['dLat']; $dLng = $_POST['dLng'];
+        $pAddr = $_POST['pAddr']; $dAddr = $_POST['dAddr'];
+        $vehicle = $_POST['vehicle'] ?? 'bike';
+
+        $dist = getDistance($pLat, $pLng, $dLat, $dLng);
+        $fare = ($vehicle == 'bike') ? max(20, $dist * 10) : max(50, $dist * 15);
+
+        $stmt = $conn->prepare("INSERT INTO rides (customer_id, status, pickup_lat, pickup_lng, drop_lat, drop_lng, pickup_addr, drop_addr, fare, vehicle_type) VALUES (?, 'requested', ?, ?, ?, ?, ?, ?, ?, ?)");
+        $stmt->bind_param("iddddssds", $uid, $pLat, $pLng, $dLat, $dLng, $pAddr, $dAddr, $fare, $vehicle);
+        $stmt->execute();
+        
+        createNotification($conn, $uid, "Ride requested. Finding drivers...", 'info');
+        $response = ['status' => 'success'];
+    }
+
+    elseif ($api === 'driver_update') {
+        $ride_id = $_POST['ride_id'];
+        $status = $_POST['status'];
+        $lat = $_POST['lat'];
+        $lng = $_POST['lng'];
+        $uid = $_SESSION['user_id'];
+
+        $conn->query("UPDATE users SET lat = $lat, lng = $lng WHERE id = $uid");
+
+        if ($status == 'declined') {
+            $conn->query("UPDATE rides SET status = 'cancelled' WHERE id = $ride_id");
+            $response = ['status' => 'updated'];
+        } else {
+            $r = $conn->query("SELECT customer_id FROM rides WHERE id = $ride_id")->fetch_assoc();
+            $cid = $r['customer_id'];
+
+            if ($status == 'accepted') {
+                $conn->query("UPDATE rides SET status = 'accepted', driver_id = $uid, driver_lat = $lat, driver_lng = $lng WHERE id = $ride_id");
+                createNotification($conn, $cid, "A driver has accepted your ride!", 'success');
+            } else {
+                $conn->query("UPDATE rides SET status = '$status', driver_lat = $lat, driver_lng = $lng WHERE id = $ride_id");
+                if ($status == 'arrived') createNotification($conn, $cid, "Driver has arrived at pickup location.", 'info');
+                if ($status == 'started') createNotification($conn, $cid, "Trip started. Enjoy your ride!", 'info');
+                if ($status == 'completed') createNotification($conn, $cid, "Destination reached. Please pay the fare.", 'success');
+            }
+            $response =['status' => 'updated'];
+        }
+    }
+
+    elseif ($api === 'cancel_ride') {
+        $ride_id = $_POST['ride_id'];
+        $conn->query("UPDATE rides SET status = 'cancelled' WHERE id = $ride_id");
+        $r = $conn->query("SELECT customer_id, driver_id FROM rides WHERE id = $ride_id")->fetch_assoc();
+        createNotification($conn, $r['customer_id'], "Ride cancelled.", 'error');
+        if($r['driver_id']) createNotification($conn, $r['driver_id'], "Ride cancelled by customer.", 'error');
+        $response = ['status' => 'success'];
+    }
+
+    elseif ($api === 'pay_ride') {
+        $ride_id = $_POST['ride_id'];
+        $r = $conn->query("SELECT customer_id, driver_id, fare FROM rides WHERE id = $ride_id")->fetch_assoc();
+        $fare = $r['fare'];
+        $cid = $r['customer_id'];
+        $did = $r['driver_id'];
+
+        $conn->query("UPDATE users SET wallet_balance = wallet_balance - $fare WHERE id = $cid");
+        $conn->query("UPDATE users SET wallet_balance = wallet_balance + $fare WHERE id = $did");
+        $conn->query("UPDATE rides SET status = 'paid' WHERE id = $ride_id");
+
+        createNotification($conn, $cid, "Payment of Rs. $fare successful.", 'success');
+        createNotification($conn, $did, "Received payment of Rs. $fare.", 'success');
+
+        $response = ['status' => 'success'];
+    }
+
+    elseif ($api === 'rate_ride') {
+        $ride_id = $_POST['ride_id'];
+        $rating = (int)$_POST['rating'];
+        $conn->query("UPDATE rides SET rating = $rating WHERE id = $ride_id");
+        createNotification($conn, $_SESSION['user_id'], "You rated the driver $rating stars. Thank you!", 'success');
+        $response =['status' => 'success'];
+    }
+
+    elseif ($api === 'add_money') {
+        $amount = (float)$_POST['amount'];
+        $uid = $_SESSION['user_id'];
+        $conn->query("UPDATE users SET wallet_balance = wallet_balance + $amount WHERE id = $uid");
+        createNotification($conn, $uid, "Wallet recharged with Rs. $amount", 'success');
+        $response =['status' => 'success'];
+    }
+
+    elseif ($api === 'get_activity_data') {
+        $uid = $_SESSION['user_id'];
+        // Mark read
+        $conn->query("UPDATE notifications SET is_read = 1 WHERE user_id = $uid");
+        
+        $n_res = $conn->query("SELECT * FROM notifications WHERE user_id = $uid ORDER BY id DESC LIMIT 20");
+        $notifs = [];
+        while($n = $n_res->fetch_assoc()) $notifs[] = $n;
+
+        $h_res = $conn->query("SELECT * FROM rides WHERE (customer_id = $uid OR driver_id = $uid) AND status = 'paid' ORDER BY id DESC LIMIT 10");
+        $history =[];
+        while($h = $h_res->fetch_assoc()) $history[] = $h;
+
+        $response =['status' => 'success', 'notifications' => $notifs, 'history' => $history];
+    }
+
+    elseif ($api === 'toggle_theme') {
+        $theme = $_POST['theme'];
+        $uid = $_SESSION['user_id'];
+        $conn->query("UPDATE users SET theme_pref = '$theme' WHERE id = $uid");
+        $response = ['status' => 'success'];
+    }
+
+    elseif ($api === 'get_address') {
+        $lat = $_POST['lat']; $lng = $_POST['lng'];
+        $url = "https://nominatim.openstreetmap.org/reverse?format=json&lat=$lat&lon=$lng";
+        $options = ["http" =>["header" => "User-Agent: RideAppPro/1.0\r\n"]];
+        $context = stream_context_create($options);
+        echo file_get_contents($url, false, $context);
+        exit;
+    }
+
+    echo json_encode($response);
+    exit;
+}
+
+// Initial session setup
+$is_logged_in = isset($_SESSION['user_id']);
+$user_role = $is_logged_in ? $_SESSION['role'] : '';
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>RidePro App</title>
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <!-- FontAwesome -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <style>
+        /* CSS Variables */
+        :root {
+            --primary: #0056b3;
+            --accent: #2979FF;
+            --yellow: #FFC107;
+            --green: #00C853;
+            --bg: #f8f9fa;
+            --card: #ffffff;
+            --text: #333333;
+            --border: #eeeeee;
+            --danger: #ff5252;
+            --gray: #9e9e9e;
+            --input-bg: #f0f2f5;
+            --shadow: 0 4px 15px rgba(0,0,0,0.08);
+            --sheet-shadow: 0 -4px 20px rgba(0,0,0,0.1);
+            --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        [data-theme="dark"] {
+            --primary: #ffffff;
+            --accent: #448AFF;
+            --bg: #121212;
+            --card: #1E1E1E;
+            --text: #f5f5f5;
+            --border: #333333;
+            --input-bg: #2c2c2c;
+            --shadow: 0 4px 15px rgba(0,0,0,0.4);
+            --sheet-shadow: 0 -4px 20px rgba(0,0,0,0.5);
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--font-family); }
+        body { background: #333; display: flex; justify-content: center; min-height: 100vh; }
+        
+        .app-container {
+            width: 100%; max-width: 480px; background: var(--bg); color: var(--text);
+            position: relative; overflow-y: auto; overflow-x: hidden;
+            display: flex; flex-direction: column; height: 100vh;
+            box-shadow: 0 0 20px rgba(0,0,0,0.5); padding-bottom: 80px;
+        }
+
+        /* Utility */
+        .hidden { display: none !important; }
+        .text-center { text-align: center; }
+        .flex { display: flex; }
+        .flex-col { display: flex; flex-direction: column; }
+        .space-between { justify-content: space-between; }
+        .align-center { align-items: center; }
+        .bold { font-weight: 700; }
+        .text-gray { color: var(--gray); font-size: 13px; }
+        .text-primary { color: var(--accent); }
+
+        /* Auth Screen */
+        .auth-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: #1565C0; z-index: 10000; display: flex; flex-direction: column;
+            justify-content: center; align-items: center; padding: 20px;
+        }
+        .auth-card {
+            background: var(--card); width: 100%; border-radius: 25px; padding: 30px 20px;
+            display: flex; flex-direction: column; gap: 15px; box-shadow: var(--shadow);
+            position: relative; margin-top: 40px;
+        }
+        .auth-logo {
+            width: 70px; height: 70px; background: var(--yellow); border-radius: 50%;
+            display: flex; justify-content: center; align-items: center; font-size: 30px;
+            color: #333; position: absolute; top: -35px; left: calc(50% - 35px); box-shadow: var(--shadow);
+        }
+        .auth-card h2 { text-align: center; margin-top: 25px; margin-bottom: 10px; color: var(--text); }
+
+        /* Inputs */
+        .custom-input {
+            width: 100%; background: var(--input-bg); border: 1px solid var(--border);
+            padding: 12px 15px; border-radius: 10px; font-size: 14px; color: var(--text);
+            transition: 0.3s; outline: none;
+        }
+        .custom-input:focus { border-color: var(--accent); background: var(--card); }
+
+        /* Buttons */
+        .btn {
+            width: 100%; padding: 14px; border-radius: 12px; font-weight: 700; font-size: 15px;
+            text-transform: uppercase; margin-top: 10px; display: flex; justify-content: center;
+            align-items: center; gap: 8px; cursor: pointer; border: none; transition: 0.2s;
+        }
+        .btn:active { transform: scale(0.98); }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn-yellow { background: var(--yellow); color: #000; box-shadow: 0 4px 10px rgba(255,193,7,0.3); }
+        .btn-green { background: var(--green); color: #fff; box-shadow: 0 4px 10px rgba(0,200,83,0.3); }
+        .btn-red { background: transparent; color: var(--danger); border: 2px solid var(--danger); }
+        .btn-black { background: #222; color: #fff; }
+
+        /* Role Cards (Auth) */
+        .role-cards { display: flex; gap: 10px; margin-bottom: 10px; }
+        .role-card {
+            flex: 1; border: 2px solid var(--border); border-radius: 12px; padding: 10px;
+            text-align: center; cursor: pointer; transition: 0.2s; opacity: 0.7; color: var(--text);
+        }
+        .role-card.selected { border-color: var(--accent); background: rgba(41, 121, 255, 0.1); opacity: 1; }
+
+        /* Map & Layout */
+        #map-view { flex: 1; display: flex; flex-direction: column; position: relative; min-height: 60vh; }
+        #map { width: 100%; height: 100%; position: absolute; top: 0; left: 0; z-index: 1; }
+        
+        .top-bar {
+            position: absolute; top: 15px; left: 15px; right: 15px; z-index: 10;
+            display: flex; justify-content: space-between; pointer-events: none;
+        }
+        .balance-pill {
+            background: var(--card); padding: 8px 15px; border-radius: 30px;
+            box-shadow: var(--shadow); display: flex; align-items: center; gap: 8px;
+            font-weight: bold; pointer-events: auto; font-size: 14px;
+        }
+        .locate-btn {
+            background: var(--card); width: 40px; height: 40px; border-radius: 50%;
+            display: flex; justify-content: center; align-items: center;
+            box-shadow: var(--shadow); pointer-events: auto; cursor: pointer; font-size: 18px;
+        }
+
+        /* Bottom Sheet */
+        .bottom-sheet-container {
+            position: absolute; bottom: 10px; left: 0; width: 100%; padding: 0 10px;
+            z-index: 1000; pointer-events: none; display: flex; flex-direction: column;
+            justify-content: flex-end;
+        }
+        .sheet-card {
+            background: var(--card); padding: 20px; border-radius: 20px;
+            box-shadow: var(--sheet-shadow); pointer-events: auto; position: relative;
+        }
+
+        /* Location Inputs */
+        .loc-group { position: relative; display: flex; align-items: center; margin-bottom: 10px; }
+        .loc-dot { width: 12px; height: 12px; border-radius: 50%; margin-right: 12px; flex-shrink: 0; }
+        .loc-dot.green { background: var(--green); }
+        .loc-dot.red { background: var(--danger); }
+        .autocomplete-dropdown {
+            position: absolute; top: 100%; left: 24px; right: 0; background: var(--card);
+            border: 1px solid var(--border); border-radius: 10px; max-height: 200px;
+            overflow-y: auto; z-index: 2000; box-shadow: var(--shadow); display: none;
+        }
+        .ac-item { padding: 12px; border-bottom: 1px solid var(--border); font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 10px; }
+        .ac-item:hover { background: var(--input-bg); }
+
+        /* Vehicle Selection */
+        .vehicle-grid { display: flex; gap: 10px; margin: 15px 0; }
+        .vehicle-card {
+            flex: 1; border: 2px solid var(--border); border-radius: 12px; padding: 10px;
+            text-align: center; cursor: pointer; transition: 0.2s; opacity: 0.7;
+        }
+        .vehicle-card i { font-size: 24px; margin-bottom: 5px; color: var(--text); }
+        .vehicle-card.selected { border-color: var(--yellow); background: rgba(255, 193, 7, 0.1); opacity: 1; transform: translateY(-2px); }
+
+        /* Timeline Component */
+        .timeline { position: relative; padding-left: 20px; margin: 10px 0 10px 8px; border-left: 2px dashed #ddd; }
+        .timeline-item { position: relative; margin-bottom: 12px; font-size: 14px; }
+        .timeline-item .t-dot {
+            position: absolute; left: -26px; top: 3px; width: 10px; height: 10px;
+            border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #ddd; background: var(--gray);
+        }
+        .t-dot.green { background: var(--green); }
+        .t-dot.red { background: var(--danger); }
+
+        /* Bottom Nav */
+        .bottom-nav {
+            position: fixed; bottom: 0; width: 100%; max-width: 480px; height: 70px;
+            background: linear-gradient(135deg, #1565C0, #42A5F5); border-radius: 20px 20px 0 0;
+            display: flex; justify-content: space-around; align-items: center;
+            box-shadow: 0 -4px 15px rgba(0,0,0,0.1); z-index: 3000;
+        }
+        .nav-item {
+            display: flex; flex-direction: column; align-items: center; color: rgba(255,255,255,0.6);
+            width: 20%; cursor: pointer; transition: 0.3s; position: relative;
+        }
+        .nav-item i { font-size: 20px; margin-bottom: 5px; transition: 0.3s; }
+        .nav-item span { font-size: 10px; }
+        .nav-item.active { color: #fff; font-weight: bold; }
+        .nav-item.active i { transform: translateY(-3px); }
+        .nav-badge {
+            position: absolute; top: -5px; right: 15px; background: var(--danger); color: white;
+            font-size: 10px; width: 16px; height: 16px; border-radius: 50%;
+            display: flex; justify-content: center; align-items: center; border: 2px solid #fff;
+            transition: 0.3s; transform: scale(0);
+        }
+        .nav-badge.show { transform: scale(1); }
+
+        /* Tabs (Wallet, Notifications, Profile) */
+        .full-page-tab {
+            position: absolute; top: 0; left: 0; width: 100%; min-height: 100%;
+            background: var(--bg); z-index: 2000; padding-bottom: 100px; display: none;
+        }
+        .page-header { padding: 20px; background: var(--card); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 100; }
+        .page-header h2 { font-size: 22px; margin: 0; }
+
+        /* Wallet Card */
+        .wallet-card {
+            background: linear-gradient(135deg, #1565C0, #42A5F5); color: #fff;
+            margin: 20px; padding: 25px; border-radius: 20px; box-shadow: 0 8px 20px rgba(21,101,192,0.3);
+            position: relative; overflow: hidden;
+        }
+        .wallet-card::after {
+            content: ''; position: absolute; top: -30px; right: -30px; width: 120px; height: 120px;
+            background: rgba(255,255,255,0.1); border-radius: 50%;
+        }
+        .wallet-balance { font-size: 42px; font-weight: bold; margin: 10px 0 20px; }
+        .wallet-btns { display: flex; gap: 10px; }
+        .w-btn { flex: 1; background: rgba(255,255,255,0.2); border: 1px solid #fff; color: #fff; padding: 10px; border-radius: 10px; text-align: center; cursor: pointer; }
+
+        /* History & Notifications Cards */
+        .history-list { padding: 0 20px; }
+        .history-card {
+            background: var(--card); border-radius: 16px; padding: 15px; margin-bottom: 15px;
+            box-shadow: var(--shadow); border: 1px solid var(--border);
+        }
+        .h-header { display: flex; justify-content: space-between; font-size: 12px; color: var(--gray); border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 10px; }
+        .h-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+        .fare-amount.red { color: var(--danger); font-weight: bold; }
+        .fare-amount.green { color: var(--green); font-weight: bold; }
+        
+        .notif-item {
+            display: flex; gap: 15px; padding: 15px 20px; background: var(--card);
+            border-bottom: 1px solid var(--border); align-items: flex-start;
+        }
+        .n-icon { width: 40px; height: 40px; border-radius: 50%; display: flex; justify-content: center; align-items: center; flex-shrink: 0; }
+        .n-info { background: #E3F2FD; color: #1565C0; }
+        .n-success { background: #E8F5E9; color: #2E7D32; }
+        .n-error { background: #FFEBEE; color: #C62828; }
+        .n-content h4 { font-size: 15px; margin-bottom: 5px; }
+        .n-content p { font-size: 13px; color: var(--gray); }
+
+        /* Profile & Settings */
+        .profile-card { background: var(--card); border-radius: 0 0 25px 25px; padding: 30px 20px; text-align: center; box-shadow: var(--shadow); margin-bottom: 20px; }
+        .avatar { width: 80px; height: 80px; border-radius: 50%; background: linear-gradient(135deg, #1565C0, #42A5F5); color: #fff; display: inline-flex; justify-content: center; align-items: center; font-size: 40px; margin-bottom: 15px; }
+        .settings-card { background: var(--card); border-radius: 16px; margin: 0 20px; box-shadow: var(--shadow); overflow: hidden; }
+        .setting-item { padding: 16px; display: flex; justify-content: space-between; border-bottom: 1px solid var(--border); cursor: pointer; }
+        .setting-item:last-child { border-bottom: none; }
+
+        /* Toasts */
+        #toast-container { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 5000; width: 90%; max-width: 400px; display: flex; flex-direction: column; gap: 10px; pointer-events: none; }
+        .toast { background: var(--card); padding: 15px; border-radius: 12px; box-shadow: var(--shadow); display: flex; align-items: center; gap: 12px; pointer-events: auto; animation: slideDown 0.3s forwards; border-left: 5px solid var(--primary); color: var(--text); }
+        .toast.success { border-left-color: var(--green); }
+        .toast.error { border-left-color: var(--danger); }
+        @keyframes slideDown { from { transform: translateY(-20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+        
+        /* Rating Modal */
+        #rating-modal {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.7); z-index: 5000; display: flex; justify-content: center; align-items: center;
+            padding: 20px; opacity: 0; pointer-events: none; transition: 0.3s;
+        }
+        #rating-modal.show { opacity: 1; pointer-events: auto; }
+        .rating-card { background: var(--card); width: 100%; max-width: 350px; border-radius: 20px; padding: 30px; text-align: center; transform: scale(0.5); transition: 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
+        #rating-modal.show .rating-card { transform: scale(1); }
+        .r-icon { width: 60px; height: 60px; border-radius: 50%; background: #E8F5E9; color: var(--green); display: inline-flex; justify-content: center; align-items: center; font-size: 30px; margin-bottom: 15px; }
+        .stars { display: flex; justify-content: center; gap: 10px; margin: 20px 0; }
+        .star { font-size: 35px; color: var(--gray); cursor: pointer; transition: 0.2s; }
+        .star.active { color: var(--yellow); transform: scale(1.2); }
+        
+        /* Driver Specific */
+        .driver-header { display: flex; align-items: center; gap: 15px; padding-bottom: 15px; border-bottom: 1px solid var(--border); margin-bottom: 15px; }
+        .d-avatar { width: 50px; height: 50px; border-radius: 50%; background: #eee; display: flex; justify-content: center; align-items: center; }
+        
+        .spinner { border: 3px solid rgba(255,255,255,0.3); border-radius: 50%; border-top: 3px solid #fff; width: 20px; height: 20px; animation: spin 1s linear infinite; display: none; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .loading .spinner { display: block; } .loading span { display: none; }
+    </style>
+</head>
+<body>
+
+<div class="app-container">
+
+    <!-- Auth Screen -->
+    <?php if (!$is_logged_in): ?>
+    <div class="auth-screen" id="auth-screen">
+        <div class="auth-card">
+            <div class="auth-logo"><i class="fa-solid fa-taxi"></i></div>
+            <h2>RidePro</h2>
+            
+            <!-- Login View -->
+            <div id="login-view">
+                <input type="email" id="l-email" class="custom-input" placeholder="Email" value="customer@test.com">
+                <input type="password" id="l-pass" class="custom-input" placeholder="Password" value="123456" style="margin-top: 10px;">
+                <button class="btn btn-yellow" onclick="handleAuth('login')" id="btn-login">
+                    <span>Login</span><div class="spinner"></div>
+                </button>
+                <div class="text-center" style="margin-top: 15px;">
+                    <a href="#" onclick="toggleAuth()" class="text-primary text-gray">New here? Create Account</a>
+                </div>
+            </div>
+
+            <!-- Register View -->
+            <div id="register-view" class="hidden">
+                <input type="text" id="r-name" class="custom-input" placeholder="Full Name">
+                <input type="email" id="r-email" class="custom-input" placeholder="Email" style="margin-top: 10px;">
+                <input type="password" id="r-pass" class="custom-input" placeholder="Password" style="margin-top: 10px;">
+                
+                <div class="role-cards" style="margin-top: 15px;">
+                    <div class="role-card selected" onclick="selectRole('customer')" id="rc-customer">
+                        <i class="fa-solid fa-user"></i><br>Customer
+                    </div>
+                    <div class="role-card" onclick="selectRole('driver')" id="rc-driver">
+                        <i class="fa-solid fa-car"></i><br>Driver
+                    </div>
+                </div>
+
+                <button class="btn btn-yellow" onclick="handleAuth('register')" id="btn-register">
+                    <span>Create Account</span><div class="spinner"></div>
+                </button>
+                <div class="text-center" style="margin-top: 15px;">
+                    <a href="#" onclick="toggleAuth()" class="text-primary text-gray">Already have an account? Login</a>
+                </div>
+            </div>
+        </div>
+    </div>
+    <?php else: ?>
+
+    <!-- MAIN APP TABS -->
+    <!-- Tab 1: Map View (Home) -->
+    <div id="tab-home" class="flex-col" style="flex:1; width: 100%;">
+        <div id="map-view">
+            <div id="map"></div>
+            <div class="top-bar">
+                <div class="balance-pill"><i class="fa-solid fa-wallet text-green" style="color:var(--green)"></i> <span id="ui-balance">Rs. 0</span></div>
+                <div class="locate-btn" onclick="locateUser()"><i class="fa-solid fa-crosshairs"></i></div>
+            </div>
+            
+            <div class="bottom-sheet-container">
+                <div class="sheet-card">
+                    
+                    <!-- CUSTOMER UI -->
+                    <?php if ($user_role === 'customer'): ?>
+                        <!-- C: IDLE -->
+                        <div id="state-idle" class="ui-state">
+                            <h3 style="margin-bottom: 15px;">Where to?</h3>
+                            
+                            <div class="loc-group">
+                                <div class="loc-dot green"></div>
+                                <input type="text" class="custom-input" id="inp-pickup" placeholder="Search Pickup Location" autocomplete="off">
+                                <div class="autocomplete-dropdown" id="ac-pickup"></div>
+                            </div>
+                            
+                            <div class="loc-group">
+                                <div class="loc-dot red"></div>
+                                <input type="text" class="custom-input" id="inp-drop" placeholder="Search Drop Location" autocomplete="off">
+                                <div class="autocomplete-dropdown" id="ac-drop"></div>
+                            </div>
+
+                            <div class="vehicle-grid">
+                                <div class="vehicle-card selected" onclick="selectVehicle('bike')" id="vc-bike">
+                                    <i class="fa-solid fa-motorcycle"></i><br>Bike<br><span class="text-gray" id="pr-bike">Est. -</span>
+                                </div>
+                                <div class="vehicle-card" onclick="selectVehicle('tempo')" id="vc-tempo">
+                                    <i class="fa-solid fa-truck-pickup"></i><br>Tempo<br><span class="text-gray" id="pr-tempo">Est. -</span>
+                                </div>
+                            </div>
+
+                            <button class="btn btn-yellow" id="btn-request" onclick="requestRide()" disabled>
+                                <span>Request Ride</span><div class="spinner"></div>
+                            </button>
+                        </div>
+
+                        <!-- C: ACTIVE RIDE -->
+                        <div id="state-active" class="ui-state hidden">
+                            <div class="flex space-between align-center" style="margin-bottom: 15px;">
+                                <h3 id="c-status-text" class="text-primary">Finding Driver...</h3>
+                                <h3 id="c-fare-text">Rs. 0</h3>
+                            </div>
+                            
+                            <div class="timeline">
+                                <div class="timeline-item"><div class="t-dot green"></div><span id="c-addr-pickup" class="text-gray">...</span></div>
+                                <div class="timeline-item" style="margin-bottom:0;"><div class="t-dot red"></div><span id="c-addr-drop" class="text-gray">...</span></div>
+                            </div>
+                            
+                            <button class="btn btn-red" id="btn-cancel" onclick="cancelRide()">Cancel Ride</button>
+                        </div>
+
+                        <!-- C: PAYMENT -->
+                        <div id="state-pay" class="ui-state hidden text-center">
+                            <i class="fa-solid fa-check-circle" style="font-size: 40px; color: var(--green); margin-bottom: 10px;"></i>
+                            <h3>Ride Completed</h3>
+                            <div style="font-size: 36px; font-weight: bold; margin: 15px 0;" id="pay-amt">Rs. 0</div>
+                            <button class="btn btn-green" onclick="payRide()" id="btn-pay"><span>Pay Now</span><div class="spinner"></div></button>
+                        </div>
+                    <?php endif; ?>
+
+                    <!-- DRIVER UI -->
+                    <?php if ($user_role === 'driver'): ?>
+                        <!-- D: IDLE -->
+                        <div id="driver-idle" class="ui-state text-center">
+                            <div style="width:60px; height:60px; border-radius:50%; background:#E8F5E9; color:var(--green); display:inline-flex; justify-content:center; align-items:center; font-size:25px; margin-bottom:10px;">
+                                <i class="fa-solid fa-satellite-dish"></i>
+                            </div>
+                            <h3>You are Online</h3>
+                            <p class="text-gray">Waiting for ride requests...</p>
+                        </div>
+
+                        <!-- D: REQUEST -->
+                        <div id="driver-request" class="ui-state hidden">
+                            <div class="driver-header space-between">
+                                <div class="flex align-center" style="gap:10px;">
+                                    <div class="d-avatar"><i class="fa-solid fa-user text-gray"></i></div>
+                                    <div>
+                                        <div class="bold" id="req-name">Customer Name</div>
+                                        <div class="text-gray"><i class="fa-solid fa-star" style="color:var(--yellow)"></i> 4.8</div>
+                                    </div>
+                                </div>
+                                <h2 id="req-fare">Rs. 0</h2>
+                            </div>
+                            
+                            <span style="background:var(--border); padding:3px 10px; border-radius:10px; font-size:12px; text-transform:uppercase;" id="req-veh">Bike</span>
+                            
+                            <div class="timeline" style="margin-top:15px;">
+                                <div class="timeline-item"><div class="t-dot green"></div><span id="req-pickup" class="text-gray">...</span></div>
+                                <div class="timeline-item" style="margin-bottom:0;"><div class="t-dot red"></div><span id="req-drop" class="text-gray">...</span></div>
+                            </div>
+                            
+                            <div class="flex" style="gap:10px;">
+                                <button class="btn btn-red" onclick="driverUpdate('declined')">Decline</button>
+                                <button class="btn btn-green" onclick="driverUpdate('accepted')">Accept</button>
+                            </div>
+                        </div>
+
+                        <!-- D: ACTIVE -->
+                        <div id="driver-active" class="ui-state hidden">
+                            <h3 id="d-status-text" class="text-primary text-center" style="margin-bottom: 15px;">Heading to Pickup</h3>
+                            <button class="btn btn-black" id="btn-simulate" onclick="startSimulation()">Simulate: Arrive</button>
+                        </div>
+
+                        <!-- D: WAITING PAYMENT -->
+                        <div id="driver-waiting-payment" class="ui-state hidden text-center">
+                            <i class="fa-solid fa-clock" style="font-size: 40px; color: var(--yellow); margin-bottom: 10px;"></i>
+                            <h3>Ride Finished</h3>
+                            <p class="text-gray">Waiting for payment...</p>
+                        </div>
+                    <?php endif; ?>
+
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Tab 2: Wallet -->
+    <div id="tab-wallet" class="full-page-tab">
+        <div class="page-header"><h2>Wallet</h2></div>
+        <div class="wallet-card">
+            <div style="font-size: 12px; letter-spacing: 1px;">TOTAL BALANCE</div>
+            <div class="wallet-balance" id="w-balance">Rs. 0</div>
+            <div class="wallet-btns">
+                <div class="w-btn" onclick="addMoney()"><i class="fa-solid fa-plus"></i> Add Money</div>
+                <div class="w-btn"><i class="fa-solid fa-qrcode"></i> Scan</div>
+            </div>
+        </div>
+        <h4 style="margin: 20px 20px 10px;">Recent Transactions</h4>
+        <div class="history-list" id="w-history">
+            <!-- Populated via JS -->
+        </div>
+    </div>
+
+    <!-- Tab 3: Notifications -->
+    <div id="tab-notify" class="full-page-tab">
+        <div class="page-header"><h2>Notifications</h2></div>
+        <div id="n-list">
+            <!-- Populated via JS -->
+        </div>
+    </div>
+
+    <!-- Tab 4: Profile -->
+    <div id="tab-profile" class="full-page-tab">
+        <div class="profile-card">
+            <div class="avatar"><i class="fa-solid fa-user"></i></div>
+            <h2 id="p-name">Loading...</h2>
+            <p class="text-gray" id="p-email">loading@...</p>
+        </div>
+        
+        <div class="settings-card">
+            <div class="setting-item">
+                <div class="flex align-center"><i class="fa-solid fa-moon text-primary" style="width:30px"></i> Dark Mode</div>
+                <input type="checkbox" id="theme-toggle" onchange="toggleTheme(this)">
+            </div>
+            <div class="setting-item" onclick="postApi({api:'logout'}).then(()=>location.reload())">
+                <div class="flex align-center text-red" style="color:var(--danger)"><i class="fa-solid fa-sign-out-alt" style="width:30px"></i> Logout</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bottom Navigation -->
+    <div class="bottom-nav">
+        <div class="nav-item active" onclick="switchTab('home', this)">
+            <i class="fa-solid fa-map-marked-alt"></i><span>Home</span>
+        </div>
+        <div class="nav-item" onclick="switchTab('wallet', this)">
+            <i class="fa-solid fa-wallet"></i><span>Wallet</span>
+        </div>
+        <div class="nav-item" onclick="switchTab('notify', this)">
+            <div class="nav-badge" id="nav-badge">0</div>
+            <i class="fa-solid fa-bell"></i><span>Alerts</span>
+        </div>
+        <div class="nav-item" onclick="switchTab('profile', this)">
+            <i class="fa-solid fa-user-circle"></i><span>Account</span>
+        </div>
+    </div>
+
+    <!-- Rating Modal -->
+    <div id="rating-modal">
+        <div class="rating-card">
+            <div class="r-icon"><i class="fa-solid fa-check"></i></div>
+            <h2>Ride Completed!</h2>
+            <p class="text-gray" style="margin-top:5px">How was your driver?</p>
+            <div class="stars">
+                <i class="fa-solid fa-star star" onclick="setRating(1)"></i>
+                <i class="fa-solid fa-star star" onclick="setRating(2)"></i>
+                <i class="fa-solid fa-star star" onclick="setRating(3)"></i>
+                <i class="fa-solid fa-star star" onclick="setRating(4)"></i>
+                <i class="fa-solid fa-star star" onclick="setRating(5)"></i>
+            </div>
+            <textarea id="r-comment" class="custom-input" rows="3" placeholder="Optional comments..."></textarea>
+            <button class="btn btn-green" onclick="submitRating()">Submit Review</button>
+        </div>
+    </div>
+
+    <?php endif; ?>
+
+    <!-- Toast Container -->
+    <div id="toast-container"></div>
+
+</div>
+
+<!-- Scripts -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// ==========================================
+// GLOBALS & STATE
+// ==========================================
+const ROLE = '<?= $user_role ?>';
+let STATE = {
+    user_id: <?= $is_logged_in ? $_SESSION['user_id'] : 'null' ?>,
+    activeRide: null,
+    pickup: null, // [lat, lng]
+    drop: null,
+    pickupAddr: '',
+    dropAddr: '',
+    selectedVehicle: 'bike',
+    ratingVal: 0,
+    driverLoc: null, // [lat, lng] for driver
+    routePoints:[]
+};
+
+let map, pickupMarker, dropMarker, routeLine;
+let driverMarkers = {}; // { id: L.marker }
+let lastStatus = null;
+let lastRouteStatus = null;
+let pollInterval = null;
+let simInterval = null;
+
+// ==========================================
+// HELPERS
+// ==========================================
+async function postApi(data) {
+    const fd = new FormData();
+    for (let k in data) fd.append(k, data[k]);
+    try {
+        const res = await fetch('', { method: 'POST', body: fd });
+        return await res.json();
+    } catch (e) { console.error(e); return {status: 'error', msg: 'Network error'}; }
+}
+
+function showToast(msg, type = 'info') {
+    const tc = document.getElementById('toast-container');
+    const toast = document.createElement('div');
+    toast.className = `toast ${type}`;
+    let icon = type === 'success' ? 'fa-check-circle text-green' : (type === 'error' ? 'fa-exclamation-circle text-red' : 'fa-info-circle text-primary');
+    toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span>${msg}</span>`;
+    tc.appendChild(toast);
+    setTimeout(() => {
+        toast.style.animation = 'slideDown 0.3s forwards reverse';
+        setTimeout(() => toast.remove(), 300);
+    }, 4000);
+}
+
+function truncate(str, n=25) {
+    return (str.length > n) ? str.substr(0, n-1) + '...' : str;
+}
+
+// ==========================================
+// AUTH & INITIALIZATION
+// ==========================================
+let regRole = 'customer';
+function toggleAuth() {
+    document.getElementById('login-view').classList.toggle('hidden');
+    document.getElementById('register-view').classList.toggle('hidden');
+}
+function selectRole(r) {
+    regRole = r;
+    document.getElementById('rc-customer').classList.remove('selected');
+    document.getElementById('rc-driver').classList.remove('selected');
+    document.getElementById(`rc-${r}`).classList.add('selected');
+}
+
+async function handleAuth(action) {
+    const btn = document.getElementById(`btn-${action}`);
+    btn.classList.add('loading'); btn.disabled = true;
+    
+    let data = { api: action };
+    if (action === 'login') {
+        data.email = document.getElementById('l-email').value;
+        data.password = document.getElementById('l-pass').value;
+    } else {
+        data.name = document.getElementById('r-name').value;
+        data.email = document.getElementById('r-email').value;
+        data.password = document.getElementById('r-pass').value;
+        data.role = regRole;
+    }
+    
+    const res = await postApi(data);
+    if (res.status === 'success') location.reload();
+    else { showToast(res.msg, 'error'); btn.classList.remove('loading'); btn.disabled = false; }
+}
+
+// ==========================================
+// MAP & CORE LOGIC
+// ==========================================
+function initApp() {
+    if (!STATE.user_id) return;
+    
+    // Init Map
+    map = L.map('map', {zoomControl: false}).setView([26.8467, 80.9462], 14);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+        attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    // Initial Load
+    loadUserData().then(() => {
+        if (ROLE === 'customer') {
+            // Restore from localStorage
+            let sP = localStorage.getItem('saved_pickup');
+            let sD = localStorage.getItem('saved_drop');
+            if(sP) document.getElementById('inp-pickup').value = sP;
+            if(sD) document.getElementById('inp-drop').value = sD;
+            
+            if (!sP) locateUser();
+        } else {
+            // Driver: Center on self
+            if(STATE.driverLoc) map.setView(STATE.driverLoc, 16);
+        }
+    });
+    
+    // Map Click
+    map.on('click', async (e) => {
+        if(ROLE !== 'customer' || STATE.activeRide) return;
+        const latlng = [e.latlng.lat, e.latlng.lng];
+        if(!STATE.pickup) { await setPickupLocation(latlng, true); }
+        else if(!STATE.drop) { await setDropLocation(latlng, true); }
+    });
+
+    // Start Polling
+    pollInterval = setInterval(pollStatus, 3000);
+
+    // Setup Autocomplete
+    if(ROLE === 'customer') {
+        setupAutocomplete('pickup');
+        setupAutocomplete('drop');
+    }
+}
+
+async function loadUserData() {
+    const res = await postApi({api: 'get_user_data'});
+    if(res.status !== 'success') return;
+    
+    const u = res.user;
+    // Apply Theme
+    if(u.theme_pref === 'dark') {
+        document.documentElement.setAttribute('data-theme', 'dark');
+        document.getElementById('theme-toggle').checked = true;
+    }
+
+    // Update Basic UI
+    document.getElementById('ui-balance').innerText = `Rs. ${u.wallet_balance}`;
+    document.getElementById('w-balance').innerText = `Rs. ${u.wallet_balance}`;
+    document.getElementById('p-name').innerText = u.name;
+    document.getElementById('p-email').innerText = u.email;
+    
+    // Badge
+    const badge = document.getElementById('nav-badge');
+    if(u.unread_notif > 0) {
+        badge.innerText = u.unread_notif; badge.classList.add('show');
+    } else { badge.classList.remove('show'); }
+
+    if(ROLE === 'driver') STATE.driverLoc =[u.lat, u.lng];
+
+    // Handle Ride State
+    if(res.active_ride) {
+        STATE.activeRide = res.active_ride;
+        syncRideState();
+    } else if (STATE.activeRide && !res.active_ride) {
+        // Ride completed/cancelled since last poll
+        location.reload();
+    }
+
+    // Nearby drivers
+    if(ROLE === 'customer' && !STATE.activeRide) {
+        updateNearbyDrivers(res.nearby_drivers);
+    } else if (ROLE === 'driver') {
+        updateNearbyDrivers([{id: 'me', lat: u.lat, lng: u.lng}]);
+    }
+}
+
+async function pollStatus() {
+    if(!STATE.user_id) return;
+    const res = await postApi({api: 'get_user_data'});
+    if(res.status !== 'success') return;
+    
+    const u = res.user;
+    if(u.unread_notif > 0) {
+        document.getElementById('nav-badge').innerText = u.unread_notif;
+        document.getElementById('nav-badge').classList.add('show');
+    }
+
+    if(res.active_ride) {
+        STATE.activeRide = res.active_ride;
+        syncRideState();
+    } else if (STATE.activeRide) {
+        location.reload(); // State reset
+    }
+
+    if(ROLE === 'customer') {
+        if(!STATE.activeRide) updateNearbyDrivers(res.nearby_drivers);
+        else if(STATE.activeRide.driver_id) {
+            updateNearbyDrivers([{id: STATE.activeRide.driver_id, lat: STATE.activeRide.driver_lat, lng: STATE.activeRide.driver_lng}]);
+        }
+    }
+}
+
+// ==========================================
+// STATE SYNCHRONIZATION
+// ==========================================
+function hideAllStates() {
+    document.querySelectorAll('.ui-state').forEach(el => el.classList.add('hidden'));
+}
+
+function syncRideState() {
+    const r = STATE.activeRide;
+    const status = r.status;
+    
+    // Duplicate toast prevention
+    if(lastStatus !== status) {
+        if(ROLE === 'customer') {
+            if(status === 'accepted') showToast("Driver Accepted your ride!", "success");
+            if(status === 'arrived') showToast("Driver has Arrived!", "info");
+            if(status === 'started') showToast("Ride Started", "info");
+            if(status === 'completed') showToast("Reached Destination", "success");
+        }
+        lastStatus = status;
+    }
+
+    hideAllStates();
+    visualizeDriverRoute();
+
+    if(ROLE === 'customer') {
+        if(status === 'completed') {
+            document.getElementById('state-pay').classList.remove('hidden');
+            document.getElementById('pay-amt').innerText = `Rs. ${r.fare}`;
+        } else {
+            document.getElementById('state-active').classList.remove('hidden');
+            let txt = "Finding Driver...";
+            if(status==='accepted') txt = "Driver Arriving...";
+            if(status==='arrived') txt = "Driver Arrived!";
+            if(status==='started') txt = "En Route...";
+            document.getElementById('c-status-text').innerText = txt;
+            document.getElementById('c-fare-text').innerText = `Rs. ${r.fare}`;
+            document.getElementById('c-addr-pickup').innerText = truncate(r.pickup_addr);
+            document.getElementById('c-addr-drop').innerText = truncate(r.drop_addr);
+            
+            if(status === 'requested') document.getElementById('btn-cancel').classList.remove('hidden');
+            else document.getElementById('btn-cancel').classList.add('hidden');
+        }
+    } 
+    else if(ROLE === 'driver') {
+        if(status === 'requested') {
+            document.getElementById('driver-request').classList.remove('hidden');
+            document.getElementById('req-name').innerText = r.customer_name;
+            document.getElementById('req-fare').innerText = `Rs. ${r.fare}`;
+            document.getElementById('req-veh').innerText = r.vehicle_type;
+            document.getElementById('req-pickup').innerText = truncate(r.pickup_addr);
+            document.getElementById('req-drop').innerText = truncate(r.drop_addr);
+        } else if (['accepted', 'arrived', 'started'].includes(status)) {
+            document.getElementById('driver-active').classList.remove('hidden');
+            let sBtn = document.getElementById('btn-simulate');
+            let hd = document.getElementById('d-status-text');
+            if(status === 'accepted') { hd.innerText = "Heading to Pickup"; sBtn.innerText = "Simulate: Arrive"; }
+            if(status === 'arrived') { hd.innerText = "Waiting for Passenger"; sBtn.innerText = "Simulate: Start Trip"; }
+            if(status === 'started') { hd.innerText = "Driving to Destination"; sBtn.innerText = "Simulate: End Trip"; }
+        } else if (status === 'completed') {
+            document.getElementById('driver-waiting-payment').classList.remove('hidden');
+        }
+    }
+}
+
+// ==========================================
+// LOCATION & GEOCODING
+// ==========================================
+async function reverseGeocode(lat, lng) {
+    try {
+        const res = await postApi({api: 'get_address', lat, lng});
+        if(res && res.display_name) {
+            let parts = res.display_name.split(',');
+            return parts.slice(0,3).join(',').trim();
+        }
+    } catch(e) { console.error(e); }
+    return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+}
+
+function locateUser() {
+    if(navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+            pos => setPickupLocation([pos.coords.latitude, pos.coords.longitude], true),
+            err => setPickupLocation([26.8467, 80.9462], true)
+        );
+    }
+}
+
+async function setPickupLocation(latlng, fetchTxt=false) {
+    STATE.pickup = latlng;
+    if(pickupMarker) pickupMarker.setLatLng(latlng);
+    else {
+        pickupMarker = L.marker(latlng, {draggable: true}).addTo(map);
+        pickupMarker.on('dragend', async function(e) {
+            const pos = e.target.getLatLng();
+            await setPickupLocation([pos.lat, pos.lng], true);
+        });
+    }
+    map.flyTo(latlng, 16, {paddingBottomRight: [0, 300]});
+    
+    if(fetchTxt) {
+        const txt = await reverseGeocode(latlng[0], latlng[1]);
+        STATE.pickupAddr = txt;
+        document.getElementById('inp-pickup').value = txt;
+        localStorage.setItem('saved_pickup', txt);
+    }
+    if(STATE.drop) { drawRoute(); calcFare(); }
+    checkReady();
+}
+
+async function setDropLocation(latlng, fetchTxt=false) {
+    STATE.drop = latlng;
+    if(dropMarker) dropMarker.remove();
+    dropMarker = L.marker(latlng).addTo(map);
+    
+    if(fetchTxt) {
+        const txt = await reverseGeocode(latlng[0], latlng[1]);
+        STATE.dropAddr = txt;
+        document.getElementById('inp-drop').value = txt;
+        localStorage.setItem('saved_drop', txt);
+    }
+    if(STATE.pickup) { drawRoute(); calcFare(); }
+    checkReady();
+}
+
+function checkReady() {
+    const btn = document.getElementById('btn-request');
+    if(STATE.pickup && STATE.drop) btn.disabled = false;
+    else btn.disabled = true;
+}
+
+// Autocomplete
+function setupAutocomplete(type) {
+    const inp = document.getElementById(`inp-${type}`);
+    const ac = document.getElementById(`ac-${type}`);
+    let to;
+    
+    inp.addEventListener('input', (e) => {
+        const val = e.target.value;
+        localStorage.setItem(`saved_${type}`, val);
+        if(type==='pickup') STATE.pickupAddr = val; else STATE.dropAddr = val;
+        
+        clearTimeout(to);
+        if(val.length < 3) { ac.style.display = 'none'; return; }
+        
+        to = setTimeout(async () => {
+            try {
+                const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(val)}&limit=5`);
+                const data = await res.json();
+                ac.innerHTML = '';
+                if(data.length === 0) { ac.style.display='none'; return; }
+                
+                data.forEach(item => {
+                    const div = document.createElement('div');
+                    div.className = 'ac-item';
+                    div.innerHTML = `<i class="fa-solid fa-map-marker-alt text-gray"></i> <span>${item.display_name}</span>`;
+                    div.onclick = () => {
+                        inp.value = item.display_name;
+                        localStorage.setItem(`saved_${type}`, item.display_name);
+                        ac.style.display = 'none';
+                        const ll = [parseFloat(item.lat), parseFloat(item.lon)];
+                        if(type==='pickup') { STATE.pickupAddr = item.display_name; setPickupLocation(ll, false); }
+                        else { STATE.dropAddr = item.display_name; setDropLocation(ll, false); }
+                    };
+                    ac.appendChild(div);
+                });
+                ac.style.display = 'block';
+            } catch(e) {}
+        }, 500);
+    });
+    
+    document.addEventListener('click', (e) => { if(!inp.contains(e.target) && !ac.contains(e.target)) ac.style.display = 'none'; });
+}
+
+// ==========================================
+// ROUTING & DRAWING
+// ==========================================
+async function getRoadRoute(start, end) {
+    try {
+        const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`);
+        const data = await res.json();
+        if(data.code === 'Ok') {
+            return data.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
+        }
+    } catch(e) {}
+    // Fallback interpolation
+    let pts =[];
+    for(let i=0; i<=100; i++) {
+        let f = i/100;
+        pts.push([start[0] + (end[0]-start[0])*f, start[1] + (end[1]-start[1])*f]);
+    }
+    return pts;
+}
+
+async function drawRoute() {
+    if(routeLine) routeLine.remove();
+    const pts = await getRoadRoute(STATE.pickup, STATE.drop);
+    routeLine = L.polyline(pts, {color: varColor('--accent'), weight: 4}).addTo(map);
+    map.fitBounds(routeLine.getBounds(), {paddingBottomRight: [0, 300], padding:[20,20]});
+}
+
+function varColor(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#2979FF'; }
+
+function calcFare() {
+    if(!STATE.pickup || !STATE.drop) return;
+    const dist = getDistance(STATE.pickup, STATE.drop);
+    document.getElementById('pr-bike').innerText = `Est. Rs. ${Math.max(20, Math.round(dist * 10))}`;
+    document.getElementById('pr-tempo').innerText = `Est. Rs. ${Math.max(50, Math.round(dist * 15))}`;
+}
+
+function getDistance(ll1, ll2) {
+    const R = 6371;
+    const dLat = (ll2[0]-ll1[0])*Math.PI/180;
+    const dLon = (ll2[1]-ll1[1])*Math.PI/180;
+    const a = Math.sin(dLat/2)*Math.sin(dLat/2) + Math.cos(ll1[0]*Math.PI/180)*Math.cos(ll2[0]*Math.PI/180)*Math.sin(dLon/2)*Math.sin(dLon/2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+function selectVehicle(v) {
+    STATE.selectedVehicle = v;
+    document.getElementById('vc-bike').classList.remove('selected');
+    document.getElementById('vc-tempo').classList.remove('selected');
+    document.getElementById(`vc-${v}`).classList.add('selected');
+}
+
+// Marker Updates
+function updateNearbyDrivers(drivers) {
+    let currentIds = drivers.map(d => d.id.toString());
+    for(let id in driverMarkers) {
+        if(!currentIds.includes(id) && id !== 'me') {
+            driverMarkers[id].remove(); delete driverMarkers[id];
+        }
+    }
+    drivers.forEach(d => {
+        let id = d.id.toString();
+        let ll = [parseFloat(d.lat), parseFloat(d.lng)];
+        if(driverMarkers[id]) animateMarkerTo(driverMarkers[id], ll);
+        else {
+            let iconHTML = `<div style="font-size:24px; color:${id==='me'?'#00C853':'#333'}; filter:drop-shadow(0 2px 2px rgba(0,0,0,0.3));"><i class="fa-solid fa-car"></i></div>`;
+            driverMarkers[id] = L.marker(ll, {icon: L.divIcon({html: iconHTML, className:'', iconSize:[24,24], iconAnchor:[12,12]})}).addTo(map);
+        }
+    });
+}
+
+function animateMarkerTo(marker, endLatLng, duration = 1000) {
+    let startLatLng = marker.getLatLng();
+    let start = performance.now();
+    requestAnimationFrame(function animate(time) {
+        let progress = (time - start) / duration;
+        if(progress > 1) progress = 1;
+        let lat = startLatLng.lat + (endLatLng[0] - startLatLng.lat) * progress;
+        let lng = startLatLng.lng + (endLatLng[1] - startLatLng.lng) * progress;
+        marker.setLatLng([lat, lng]);
+        if(progress < 1) requestAnimationFrame(animate);
+    });
+}
+
+async function visualizeDriverRoute() {
+    const r = STATE.activeRide;
+    if(!r || r.status === lastRouteStatus) return;
+    lastRouteStatus = r.status;
+    
+    if(routeLine) routeLine.remove();
+    let start, end;
+    let p = [parseFloat(r.pickup_lat), parseFloat(r.pickup_lng)];
+    let d = [parseFloat(r.drop_lat), parseFloat(r.drop_lng)];
+    
+    if(!pickupMarker) pickupMarker = L.marker(p).addTo(map); else pickupMarker.setLatLng(p);
+    if(!dropMarker) dropMarker = L.marker(d).addTo(map); else dropMarker.setLatLng(d);
+    
+    if(r.status === 'requested') { start = p; end = d; }
+    else if(r.status === 'accepted') { start =[parseFloat(r.driver_lat), parseFloat(r.driver_lng)]; end = p; }
+    else if(r.status === 'arrived' || r.status === 'started') { start = p; end = d; }
+    else return;
+
+    const pts = await getRoadRoute(start, end);
+    routeLine = L.polyline(pts, {color: varColor('--accent'), weight: 4}).addTo(map);
+    map.fitBounds(routeLine.getBounds(), {paddingBottomRight:[0, 300], padding: [20,20]});
+}
+
+// ==========================================
+// ACTIONS (CUSTOMER & DRIVER)
+// ==========================================
+async function requestRide() {
+    const btn = document.getElementById('btn-request');
+    btn.classList.add('loading'); btn.disabled = true;
+    
+    const data = {
+        api: 'request_ride',
+        pLat: STATE.pickup[0], pLng: STATE.pickup[1],
+        dLat: STATE.drop[0], dLng: STATE.drop[1],
+        pAddr: STATE.pickupAddr || `${STATE.pickup[0]},${STATE.pickup[1]}`,
+        dAddr: STATE.dropAddr || `${STATE.drop[0]},${STATE.drop[1]}`,
+        vehicle: STATE.selectedVehicle
+    };
+    
+    const res = await postApi(data);
+    if(res.status === 'success') {
+        localStorage.removeItem('saved_pickup');
+        localStorage.removeItem('saved_drop');
+        document.getElementById('inp-pickup').value = '';
+        document.getElementById('inp-drop').value = '';
+        showToast("Ride Requested successfully", "success");
+        loadUserData();
+    } else {
+        showToast(res.msg, "error");
+    }
+    btn.classList.remove('loading');
+}
+
+async function cancelRide() {
+    if(!STATE.activeRide) return;
+    await postApi({api: 'cancel_ride', ride_id: STATE.activeRide.id});
+    location.reload();
+}
+
+async function driverUpdate(status) {
+    if(!STATE.activeRide) return;
+    const res = await postApi({api: 'driver_update', ride_id: STATE.activeRide.id, status: status, lat: STATE.driverLoc[0], lng: STATE.driverLoc[1]});
+    if(res.status === 'updated') {
+        if(status === 'declined') location.reload();
+        else loadUserData();
+    }
+}
+
+// SIMULATION
+async function startSimulation() {
+    const r = STATE.activeRide;
+    const sBtn = document.getElementById('btn-simulate');
+    if(r.status === 'arrived') {
+        driverUpdate('started'); return;
+    }
+    
+    sBtn.disabled = true; sBtn.innerText = "Simulating...";
+    
+    let end, nextStatus;
+    if(r.status === 'accepted') {
+        end = [parseFloat(r.pickup_lat), parseFloat(r.pickup_lng)];
+        nextStatus = 'arrived';
+    } else if(r.status === 'started') {
+        end =[parseFloat(r.drop_lat), parseFloat(r.drop_lng)];
+        nextStatus = 'completed';
+    } else return;
+
+    STATE.routePoints = await getRoadRoute(STATE.driverLoc, end);
+    let step = 0;
+    
+    simInterval = setInterval(() => {
+        if(step >= STATE.routePoints.length) {
+            clearInterval(simInterval);
+            STATE.driverLoc = STATE.routePoints[STATE.routePoints.length-1];
+            driverUpdate(nextStatus);
+            sBtn.disabled = false;
+            return;
+        }
+        
+        STATE.driverLoc = STATE.routePoints[step];
+        if(driverMarkers['me']) driverMarkers['me'].setLatLng(STATE.driverLoc);
+        map.panTo(STATE.driverLoc);
+        
+        if(step % 10 === 0) { // Update DB every 10 frames
+            postApi({api: 'driver_update', ride_id: r.id, status: r.status, lat: STATE.driverLoc[0], lng: STATE.driverLoc[1]});
+        }
+        step++;
+    }, 100);
+}
+
+// PAYMENT & RATING
+async function payRide() {
+    const btn = document.getElementById('btn-pay');
+    btn.classList.add('loading'); btn.disabled = true;
+    const res = await postApi({api: 'pay_ride', ride_id: STATE.activeRide.id});
+    if(res.status === 'success') {
+        document.getElementById('rating-modal').classList.add('show');
+    }
+    btn.classList.remove('loading');
+}
+
+function setRating(val) {
+    STATE.ratingVal = val;
+    document.querySelectorAll('.star').forEach((el, i) => {
+        if(i < val) el.classList.add('active');
+        else el.classList.remove('active');
+    });
+}
+
+async function submitRating() {
+    if(STATE.ratingVal === 0) { showToast("Please select stars", "error"); return; }
+    await postApi({api: 'rate_ride', ride_id: STATE.activeRide.id, rating: STATE.ratingVal});
+    showToast("Thank you for rating!", "success");
+    document.getElementById('rating-modal').classList.remove('show');
+    setTimeout(() => location.reload(), 1000);
+}
+
+// ==========================================
+// TABS & WALLET LOGIC
+// ==========================================
+async function switchTab(tab, el) {
+    document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+    el.classList.add('active');
+    
+    document.getElementById('tab-home').classList.add('hidden');
+    document.querySelectorAll('.full-page-tab').forEach(t => t.style.display = 'none');
+    
+    if(tab === 'home') {
+        document.getElementById('tab-home').classList.remove('hidden');
+        map.invalidateSize();
+    } else {
+        document.getElementById(`tab-${tab}`).style.display = 'block';
+    }
+
+    if(tab === 'wallet' || tab === 'notify') {
+        if(tab === 'notify') {
+            document.getElementById('nav-badge').classList.remove('show');
+            document.getElementById('nav-badge').innerText = '0';
+        }
+        const res = await postApi({api: 'get_activity_data'});
+        if(res.status === 'success') {
+            // Populate Notifications
+            const nList = document.getElementById('n-list');
+            nList.innerHTML = '';
+            if(res.notifications.length === 0) nList.innerHTML = `<div class="text-center text-gray" style="padding:40px;"><i class="fa-solid fa-bell-slash" style="font-size:40px;margin-bottom:10px"></i><br>No notifications</div>`;
+            else {
+                res.notifications.forEach(n => {
+                    let cls = n.type === 'success' ? 'n-success' : (n.type === 'error' ? 'n-error' : 'n-info');
+                    let icon = n.type === 'success' ? 'fa-check' : (n.type === 'error' ? 'fa-exclamation' : 'fa-info');
+                    nList.innerHTML += `<div class="notif-item">
+                        <div class="n-icon ${cls}"><i class="fa-solid ${icon}"></i></div>
+                        <div class="n-content"><h4>${n.message}</h4><p>${n.created_at}</p></div>
+                    </div>`;
+                });
+            }
+
+            // Populate Wallet History
+            const hList = document.getElementById('w-history');
+            hList.innerHTML = '';
+            if(res.history.length === 0) hList.innerHTML = `<div class="text-center text-gray" style="padding:40px;">No transactions yet</div>`;
+            else {
+                res.history.forEach(h => {
+                    let isCust = (ROLE === 'customer');
+                    let amtCls = isCust ? 'red' : 'green';
+                    let sign = isCust ? '-' : '+';
+                    hList.innerHTML += `<div class="history-card">
+                        <div class="h-header"><span>${h.created_at}</span><span style="text-transform:uppercase">${h.vehicle_type}</span></div>
+                        <div class="flex-col" style="gap:5px">
+                            <div class="flex align-center"><div class="loc-dot green" style="width:8px;height:8px"></div><span class="text-gray" style="font-size:13px">${truncate(h.pickup_addr)}</span></div>
+                            <div class="flex align-center"><div class="loc-dot red" style="width:8px;height:8px"></div><span class="text-gray" style="font-size:13px">${truncate(h.drop_addr)}</span></div>
+                        </div>
+                        <div class="h-footer">
+                            <span class="fare-amount ${amtCls}">${sign} Rs. ${h.fare}</span>
+                            <span class="text-gray" style="background:var(--input-bg);padding:3px 8px;border-radius:10px">Paid</span>
+                        </div>
+                    </div>`;
+                });
+            }
+        }
+    }
+}
+
+async function addMoney() {
+    await postApi({api: 'add_money', amount: 500});
+    showToast("Added Rs. 500 to wallet", "success");
+    loadUserData();
+}
+
+async function toggleTheme(el) {
+    const theme = el.checked ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', theme);
+    await postApi({api: 'toggle_theme', theme: theme});
+}
+
+// Init
+window.onload = initApp;
+
+</script>
+</body>
+</html>
